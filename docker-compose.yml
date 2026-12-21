@@ -1,0 +1,105 @@
+# One command starts everything:   docker compose up --build
+#   Frontend  http://localhost:3000   (nginx; proxies /api/* to the backend)
+#   API       http://localhost:8080
+#
+# Optional profiles:
+#   docker compose --profile test run --rm backend-test    # cargo test against Postgres + Redis
+#   docker compose --profile validate run --rm validate    # scripted 11-step validation via curl
+#
+# Every variable has a development default, so no .env file is required.
+# Copy .env.example to .env to override.
+
+name: task-manager
+
+x-backend-env: &backend-env
+  DATABASE_URL: postgres://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@db:5432/${POSTGRES_DB:-tasks}
+  REDIS_URL: redis://redis:6379
+  RUST_LOG: ${RUST_LOG:-task_api=info,tower_http=info}
+
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      POSTGRES_DB: ${POSTGRES_DB:-tasks}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  backend:
+    build:
+      context: ./backend
+      target: runtime
+    environment:
+      <<: *backend-env
+      APP_ENV: ${APP_ENV:-development}
+      JWT_SECRET: ${JWT_SECRET:-dev-only-jwt-secret-change-me}
+      JWT_TTL_SECONDS: ${JWT_TTL_SECONDS:-3600}
+      OTP_PEPPER: ${OTP_PEPPER:-dev-only-otp-pepper-change-me}
+      OTP_TTL_SECONDS: ${OTP_TTL_SECONDS:-300}
+      CACHE_TTL_SECONDS: ${CACHE_TTL_SECONDS:-300}
+      MAX_TASKS: ${MAX_TASKS:-5}
+      MAX_TASKS_PER_ASSIGNEE: ${MAX_TASKS_PER_ASSIGNEE:-3}
+      PORT: 8080
+    ports:
+      - "${BACKEND_PORT:-8080}:8080"
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  frontend:
+    build: ./frontend
+    ports:
+      - "${FRONTEND_PORT:-3000}:80"
+    depends_on:
+      backend:
+        condition: service_healthy
+    restart: unless-stopped
+
+  backend-test:
+    profiles: ["test"]
+    build:
+      context: ./backend
+      target: test
+    environment:
+      <<: *backend-env
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  validate:
+    profiles: ["validate"]
+    image: alpine:3.20
+    environment:
+      API_URL: http://backend:8080
+    volumes:
+      - ./scripts:/scripts:ro
+    entrypoint: ["/bin/sh", "-c", "apk add --no-cache bash curl jq >/dev/null && bash /scripts/validate.sh"]
+    depends_on:
+      backend:
+        condition: service_healthy
+
+volumes:
+  pgdata:
